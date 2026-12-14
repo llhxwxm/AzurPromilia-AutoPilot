@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -17,6 +18,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import zipfile
+
+from skibo.github_mirrors import candidate_urls, probe_domains
+
+MIRROR_PROBE_LIMIT = 8          # 每次更新只探测排名靠前的几个镜像
+MIRROR_PROBE_TIMEOUT = 3.0
+MIRROR_PROBE_TTL = 600.0        # 探测结果缓存 10 分钟
+MIRROR_BUDGET_SECONDS = 90.0    # 镜像阶段总预算，超出改走官方源
+MIRROR_READ_TIMEOUT = 15.0
+SPEED_PROBE_BYTES = 1 << 20     # 选源测速：每个候选读 1 MiB 比较吞吐
+SPEED_PROBE_TIMEOUT = 6.0
+SPEED_PROBE_LIMIT = 6           # 最多同时测速的候选数（4 个镜像 + 官方）
 
 GITHUB_OWNER = 'xeKapw'
 GITHUB_REPO = 'AzurPromilia-AutoPilot'
@@ -159,12 +171,15 @@ class UpdateDownloader:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
+        self._mirror_probe_cache: tuple[float, frozenset[str]] | None = None
         self._state = {
             'status': 'idle',
             'file_name': '',
             'saved_path': '',
             'downloaded_bytes': 0,
             'total_bytes': 0,
+            'source': '',
+            'mirrors_tried': 0,
             'error': '',
         }
 
@@ -199,6 +214,8 @@ class UpdateDownloader:
                 'total_bytes': 0,
                 'sha256': '',
                 'sha256_verified': False,
+                'source': '',
+                'mirrors_tried': 0,
                 'error': '',
             }
             self._thread = threading.Thread(
@@ -215,48 +232,161 @@ class UpdateDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         final_path = dest_dir / file_name
         part_path = dest_dir / (file_name + '.part')
-        hasher = hashlib.sha256()
         try:
-            req = Request(url, headers={'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}'})
-            with urlopen(req, timeout=30) as resp:
-                _validate_download_url(resp.geturl())
-                total = int(resp.headers.get('Content-Length') or 0)
+            if self._cancel.is_set():
+                raise InterruptedError('已取消下载')
+            candidates = self._download_candidates(url, expected_sha256)
+            if self._cancel.is_set():
+                raise InterruptedError('已取消下载')
+            if len(candidates) > 1:
+                candidates = self._order_by_speed(candidates)
+        except InterruptedError:
+            with self._lock:
+                self._state['status'] = 'cancelled'
+                self._state['error'] = '已取消下载'
+            return
+        errors: list[str] = []
+        started = time.monotonic()
+        for index, (candidate, label) in enumerate(candidates):
+            if label != 'github' and time.monotonic() - started > MIRROR_BUDGET_SECONDS:
+                errors.append('镜像阶段超时，改走官方源')
+                continue
+            try:
+                actual_sha256, downloaded = self._stream_candidate(candidate, label, part_path, index)
+            except InterruptedError:
+                part_path.unlink(missing_ok=True)
                 with self._lock:
-                    self._state['total_bytes'] = total
-                downloaded = 0
-                with part_path.open('wb') as fh:
-                    while True:
-                        if self._cancel.is_set():
-                            raise InterruptedError('已取消下载')
-                        chunk = resp.read(128 * 1024)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        with self._lock:
-                            self._state['downloaded_bytes'] = downloaded
-            actual_sha256 = hasher.hexdigest().lower()
+                    self._state['status'] = 'cancelled'
+                    self._state['error'] = '已取消下载'
+                return
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                errors.append(f'{label}: {exc}')
+                continue
             if expected_sha256 and actual_sha256 != expected_sha256:
-                raise RuntimeError(f'更新包 SHA-256 校验失败（期望 {expected_sha256[:12]}，实际 {actual_sha256[:12]}），已中止保存')
+                part_path.unlink(missing_ok=True)
+                errors.append(f'{label}: SHA-256 校验失败（期望 {expected_sha256[:12]}，实际 {actual_sha256[:12]}）')
+                continue
             part_path.replace(final_path)
             with self._lock:
                 self._state['status'] = 'done'
                 self._state['saved_path'] = str(final_path)
                 self._state['sha256'] = actual_sha256
                 self._state['sha256_verified'] = bool(expected_sha256)
+                self._state['downloaded_bytes'] = downloaded
+                self._state['error'] = ''
                 if self._state['total_bytes'] <= 0:
-                    self._state['total_bytes'] = self._state['downloaded_bytes']
-        except InterruptedError:
-            part_path.unlink(missing_ok=True)
+                    self._state['total_bytes'] = downloaded
+            return
+        with self._lock:
+            self._state['status'] = 'error'
+            self._state['error'] = '下载失败：' + '；'.join(errors[-3:])
+
+    def _download_candidates(self, url: str, expected_sha256: str) -> list[tuple[str, str]]:
+        """候选下载源：先探测排名靠前的镜像，只保留存活的，最后是官方源。"""
+        official = [(url, 'github')]
+        if not expected_sha256 or os.environ.get('APAP_DISABLE_MIRRORS'):
+            return official
+        try:
+            mirrors = candidate_urls(url, include_official=False)[:MIRROR_PROBE_LIMIT]
+        except ValueError:
+            return official
+        alive = self._live_mirrors([label for _, label in mirrors])
+        if not alive:
+            return official
+        return [(u, label) for u, label in mirrors if label in alive] + official
+
+    def _live_mirrors(self, domains: list[str]) -> frozenset[str]:
+        """用固定探测文件的 MD5 判断镜像是否还活着；结果缓存，避免每次更新都探测。"""
+        cached = self._mirror_probe_cache
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < MIRROR_PROBE_TTL:
+            return cached[1]
+        try:
+            rows = probe_domains(domains, timeout=MIRROR_PROBE_TIMEOUT, workers=8)
+        except Exception:  # 探测失败不影响官方源下载
+            rows = []
+        alive = frozenset(str(r.get('domain')) for r in rows if r.get('ok'))
+        self._mirror_probe_cache = (now, alive)
+        return alive
+
+    def _order_by_speed(self, candidates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """并发拉每个候选的前 1 MiB，按实测吞吐降序；测不动的排到后面，官方源永远保留。"""
+        top = candidates[:SPEED_PROBE_LIMIT]
+        rest = candidates[SPEED_PROBE_LIMIT:]
+        speeds: dict[int, float] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=SPEED_PROBE_LIMIT) as pool:
+            futures = {pool.submit(self._measure_speed, url, label): i
+                       for i, (url, label) in enumerate(top)}
+            for future, i in futures.items():
+                try:
+                    speeds[i] = future.result()
+                except InterruptedError:
+                    raise
+                except Exception:
+                    speeds[i] = 0.0
+        order = sorted(range(len(top)), key=lambda i: (-speeds.get(i, 0.0), i))
+        return [top[i] for i in order] + rest
+
+    def _measure_speed(self, url: str, label: str) -> float:
+        """读候选的前 1 MiB，返回字节/秒；任何失败都当作 0。"""
+        timeout = MIRROR_READ_TIMEOUT if label != 'github' else 30.0
+        req = Request(url, headers={
+            'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}',
+            'Range': f'bytes=0-{SPEED_PROBE_BYTES - 1}',
+            'Accept-Encoding': 'identity',
+        })
+        started = time.monotonic()
+        with urlopen(req, timeout=timeout) as resp:
+            self._validate_response_url(resp.geturl(), label)
+            got = 0
+            while got < SPEED_PROBE_BYTES:
+                if self._cancel.is_set():
+                    raise InterruptedError('已取消下载')
+                block = resp.read(min(262144, SPEED_PROBE_BYTES - got))
+                if not block:
+                    break
+                got += len(block)
+            elapsed = time.monotonic() - started
+        return got / elapsed if got and elapsed > 0 else 0.0
+
+    def _stream_candidate(self, candidate: str, label: str, part_path: Path, index: int) -> tuple[str, int]:
+        hasher = hashlib.sha256()
+        req = Request(candidate, headers={'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}'})
+        timeout = MIRROR_READ_TIMEOUT if label != 'github' else 30.0
+        with urlopen(req, timeout=timeout) as resp:
+            self._validate_response_url(resp.geturl(), label)
+            total = int(resp.headers.get('Content-Length') or 0)
             with self._lock:
-                self._state['status'] = 'cancelled'
-                self._state['error'] = '已取消下载'
-        except Exception as exc:
-            part_path.unlink(missing_ok=True)
-            with self._lock:
-                self._state['status'] = 'error'
-                self._state['error'] = f'下载失败：{exc}'
+                self._state['total_bytes'] = total
+                self._state['downloaded_bytes'] = 0
+                self._state['source'] = label
+                self._state['mirrors_tried'] = index
+            downloaded = 0
+            with part_path.open('wb') as fh:
+                while True:
+                    if self._cancel.is_set():
+                        raise InterruptedError('已取消下载')
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    with self._lock:
+                        self._state['downloaded_bytes'] = downloaded
+        return hasher.hexdigest().lower(), downloaded
+
+    def _validate_response_url(self, final_url: str, label: str) -> None:
+        """镜像只允许落在「该镜像域名」或 GitHub 官方下载域名上。"""
+        if label == 'github':
+            _validate_download_url(final_url)
+            return
+        parsed = urlsplit(final_url)
+        host = (parsed.hostname or '').lower()
+        allowed = {label.lower()} | _ALLOWED_DOWNLOAD_HOSTS
+        if parsed.scheme != 'https' or host not in allowed:
+            raise ValueError('下载被重定向到非白名单域名')
 
     def apply_downloaded(self) -> dict:
         """解压已下载的 Release ZIP，启动独立更新脚本覆盖程序文件（保留大地图与用户数据）并自动重启。"""
