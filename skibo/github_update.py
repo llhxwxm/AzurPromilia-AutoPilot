@@ -18,6 +18,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import zipfile
 
+from skibo.github_mirrors import MIRROR_HOSTS, candidate_urls
+
 GITHUB_OWNER = 'xeKapw'
 GITHUB_REPO = 'AzurPromilia-AutoPilot'
 REPO_URL = f'https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}'
@@ -165,6 +167,8 @@ class UpdateDownloader:
             'saved_path': '',
             'downloaded_bytes': 0,
             'total_bytes': 0,
+            'source': '',
+            'mirrors_tried': 0,
             'error': '',
         }
 
@@ -199,6 +203,8 @@ class UpdateDownloader:
                 'total_bytes': 0,
                 'sha256': '',
                 'sha256_verified': False,
+                'source': '',
+                'mirrors_tried': 0,
                 'error': '',
             }
             self._thread = threading.Thread(
@@ -215,48 +221,87 @@ class UpdateDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         final_path = dest_dir / file_name
         part_path = dest_dir / (file_name + '.part')
-        hasher = hashlib.sha256()
-        try:
-            req = Request(url, headers={'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}'})
-            with urlopen(req, timeout=30) as resp:
-                _validate_download_url(resp.geturl())
-                total = int(resp.headers.get('Content-Length') or 0)
+        candidates = self._download_candidates(url, expected_sha256)
+        errors: list[str] = []
+        for index, (candidate, label) in enumerate(candidates):
+            try:
+                actual_sha256, downloaded = self._stream_candidate(candidate, label, part_path, index)
+            except InterruptedError:
+                part_path.unlink(missing_ok=True)
                 with self._lock:
-                    self._state['total_bytes'] = total
-                downloaded = 0
-                with part_path.open('wb') as fh:
-                    while True:
-                        if self._cancel.is_set():
-                            raise InterruptedError('已取消下载')
-                        chunk = resp.read(128 * 1024)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        with self._lock:
-                            self._state['downloaded_bytes'] = downloaded
-            actual_sha256 = hasher.hexdigest().lower()
+                    self._state['status'] = 'cancelled'
+                    self._state['error'] = '已取消下载'
+                return
+            except Exception as exc:
+                part_path.unlink(missing_ok=True)
+                errors.append(f'{label}: {exc}')
+                continue
             if expected_sha256 and actual_sha256 != expected_sha256:
-                raise RuntimeError(f'更新包 SHA-256 校验失败（期望 {expected_sha256[:12]}，实际 {actual_sha256[:12]}），已中止保存')
+                part_path.unlink(missing_ok=True)
+                errors.append(f'{label}: SHA-256 校验失败（期望 {expected_sha256[:12]}，实际 {actual_sha256[:12]}）')
+                continue
             part_path.replace(final_path)
             with self._lock:
                 self._state['status'] = 'done'
                 self._state['saved_path'] = str(final_path)
                 self._state['sha256'] = actual_sha256
                 self._state['sha256_verified'] = bool(expected_sha256)
+                self._state['downloaded_bytes'] = downloaded
+                self._state['error'] = ''
                 if self._state['total_bytes'] <= 0:
-                    self._state['total_bytes'] = self._state['downloaded_bytes']
-        except InterruptedError:
-            part_path.unlink(missing_ok=True)
+                    self._state['total_bytes'] = downloaded
+            return
+        with self._lock:
+            self._state['status'] = 'error'
+            self._state['error'] = '下载失败：' + '；'.join(errors[-3:])
+
+    def _download_candidates(self, url: str, expected_sha256: str) -> list[tuple[str, str]]:
+        """候选下载源：先镜像、后官方；没有可用 SHA-256 时只用官方源。"""
+        official = [(url, 'github')]
+        if not expected_sha256 or os.environ.get('APAP_DISABLE_MIRRORS'):
+            return official
+        try:
+            candidates = candidate_urls(url, include_official=True)
+        except ValueError:
+            return official
+        return candidates or official
+
+    def _stream_candidate(self, candidate: str, label: str, part_path: Path, index: int) -> tuple[str, int]:
+        hasher = hashlib.sha256()
+        req = Request(candidate, headers={'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}'})
+        with urlopen(req, timeout=30) as resp:
+            self._validate_response_url(resp.geturl(), label)
+            total = int(resp.headers.get('Content-Length') or 0)
             with self._lock:
-                self._state['status'] = 'cancelled'
-                self._state['error'] = '已取消下载'
-        except Exception as exc:
-            part_path.unlink(missing_ok=True)
-            with self._lock:
-                self._state['status'] = 'error'
-                self._state['error'] = f'下载失败：{exc}'
+                self._state['total_bytes'] = total
+                self._state['downloaded_bytes'] = 0
+                self._state['source'] = label
+                self._state['mirrors_tried'] = index
+            downloaded = 0
+            with part_path.open('wb') as fh:
+                while True:
+                    if self._cancel.is_set():
+                        raise InterruptedError('已取消下载')
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    downloaded += len(chunk)
+                    with self._lock:
+                        self._state['downloaded_bytes'] = downloaded
+        return hasher.hexdigest().lower(), downloaded
+
+    def _validate_response_url(self, final_url: str, label: str) -> None:
+        """镜像只允许落在「该镜像域名」或 GitHub 官方下载域名上。"""
+        if label == 'github':
+            _validate_download_url(final_url)
+            return
+        parsed = urlsplit(final_url)
+        host = (parsed.hostname or '').lower()
+        allowed = MIRROR_HOSTS | _ALLOWED_DOWNLOAD_HOSTS
+        if parsed.scheme != 'https' or host not in allowed:
+            raise ValueError('下载被重定向到非白名单域名')
 
     def apply_downloaded(self) -> dict:
         """解压已下载的 Release ZIP，启动独立更新脚本覆盖程序文件（保留大地图与用户数据）并自动重启。"""

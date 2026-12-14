@@ -1,0 +1,83 @@
+"""镜像源候选与探测逻辑自检：不联网，全部用桩替换网络调用。"""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from skibo import github_mirrors
+from skibo.github_mirrors import candidate_urls, mirror_url, probe_domains
+from skibo.github_update import UpdateDownloader
+
+OFFICIAL = ('https://github.com/xeKapw/AzurPromilia-AutoPilot/releases/download/'
+            'v0.3.0-89/AzurPromilia-AutoPilot-v0.3.0-89.zip')
+
+
+class MirrorUrlTests(unittest.TestCase):
+    def test_two_forms(self):
+        self.assertEqual(mirror_url('gh.noki.icu', OFFICIAL, 'A'), 'https://gh.noki.icu/' + OFFICIAL)
+        self.assertEqual(mirror_url('github.chenc.dev', OFFICIAL, 'B'),
+                         'https://github.chenc.dev/' + OFFICIAL.split('://', 1)[1])
+        self.assertEqual(mirror_url('gh.noki.icu', OFFICIAL), 'https://gh.noki.icu/' + OFFICIAL)
+
+    def test_rejects_bad_input(self):
+        for bad in ('', 'a/b', 'host:443'):
+            with self.assertRaises(ValueError):
+                mirror_url(bad, OFFICIAL)
+        with self.assertRaises(ValueError):
+            mirror_url('gh.noki.icu', 'not-a-url')
+
+    def test_candidates_keep_official_last(self):
+        rows = candidate_urls(OFFICIAL)
+        self.assertEqual(rows[-1], (OFFICIAL, 'github'))
+        self.assertGreater(len(rows), 2)
+        self.assertTrue(all(label != 'github' for _, label in rows[:-1]))
+        self.assertTrue(all(url.startswith('https://') for url, _ in rows))
+
+    def test_table_is_sorted_by_speed(self):
+        speeds = [row[2] for row in github_mirrors.MIRRORS]
+        self.assertEqual(speeds, sorted(speeds, reverse=True))
+        self.assertEqual(len({row[0] for row in github_mirrors.MIRRORS}), len(github_mirrors.MIRRORS))
+
+
+class ProbeTests(unittest.TestCase):
+    def test_filters_and_sorts(self):
+        fake = {
+            'slow.example': {'domain': 'slow.example', 'ok': True, 'response_ms': 900.0},
+            'fast.example': {'domain': 'fast.example', 'ok': True, 'response_ms': 100.0},
+            'dead.example': {'domain': 'dead.example', 'ok': False, 'response_ms': None},
+        }
+        with mock.patch.object(github_mirrors, '_probe_one', side_effect=lambda d, *a, **k: fake[d]):
+            ranked = probe_domains(['slow.example', 'dead.example', 'fast.example'])
+        self.assertEqual([r['domain'] for r in ranked], ['fast.example', 'slow.example'])
+
+
+class DownloaderCandidateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.downloader = UpdateDownloader(Path(temporary.name))
+
+    def test_mirrors_first_with_sha(self):
+        rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        self.assertEqual(rows[-1], (OFFICIAL, 'github'))
+        self.assertEqual(rows[0][1], github_mirrors.MIRRORS[0][0])
+
+    def test_official_only_without_sha(self):
+        self.assertEqual(self.downloader._download_candidates(OFFICIAL, ''), [(OFFICIAL, 'github')])
+
+    def test_env_switch_disables_mirrors(self):
+        with mock.patch.dict(os.environ, {'APAP_DISABLE_MIRRORS': '1'}):
+            rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        self.assertEqual(rows, [(OFFICIAL, 'github')])
+
+    def test_redirect_validation(self):
+        self.downloader._validate_response_url('https://gh.noki.icu/https://github.com/x/y', 'gh.noki.icu')
+        with self.assertRaises(ValueError):
+            self.downloader._validate_response_url('https://evil.example/x', 'gh.noki.icu')
+        with self.assertRaises(ValueError):
+            self.downloader._validate_response_url('http://gh.noki.icu/x', 'gh.noki.icu')
+
+
+if __name__ == '__main__':
+    unittest.main()
