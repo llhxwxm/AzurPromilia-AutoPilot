@@ -22,6 +22,7 @@ PROBE_URL = 'https://raw.githubusercontent.com/moodlehq/moodle-exttests/master/t
 PROBE_MD5 = '47250a973d1b88d9445f94db4ef2c97a'
 EXCELLENT_KBPS = 500
 MIRROR_TIMEOUT = 8.0
+MIRROR_TABLE_DATE = '2026-12-14'  # 镜像表实测日期，便于回溯过期
 
 # (域名, 资产写法, 实测 KB/s, 探测响应 ms)，按吞吐降序；写法 'A' = /https://原始URL，'B' = /原始URL 去掉协议。
 MIRRORS: tuple[tuple[str, str, float, float], ...] = (

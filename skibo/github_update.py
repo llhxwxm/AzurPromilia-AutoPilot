@@ -232,9 +232,19 @@ class UpdateDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         final_path = dest_dir / file_name
         part_path = dest_dir / (file_name + '.part')
-        candidates = self._download_candidates(url, expected_sha256)
-        if len(candidates) > 1:
-            candidates = self._order_by_speed(candidates)
+        try:
+            if self._cancel.is_set():
+                raise InterruptedError('已取消下载')
+            candidates = self._download_candidates(url, expected_sha256)
+            if self._cancel.is_set():
+                raise InterruptedError('已取消下载')
+            if len(candidates) > 1:
+                candidates = self._order_by_speed(candidates)
+        except InterruptedError:
+            with self._lock:
+                self._state['status'] = 'cancelled'
+                self._state['error'] = '已取消下载'
+            return
         errors: list[str] = []
         started = time.monotonic()
         for index, (candidate, label) in enumerate(candidates):
@@ -311,6 +321,8 @@ class UpdateDownloader:
             for future, i in futures.items():
                 try:
                     speeds[i] = future.result()
+                except InterruptedError:
+                    raise
                 except Exception:
                     speeds[i] = 0.0
         order = sorted(range(len(top)), key=lambda i: (-speeds.get(i, 0.0), i))
@@ -329,6 +341,8 @@ class UpdateDownloader:
             self._validate_response_url(resp.geturl(), label)
             got = 0
             while got < SPEED_PROBE_BYTES:
+                if self._cancel.is_set():
+                    raise InterruptedError('已取消下载')
                 block = resp.read(min(262144, SPEED_PROBE_BYTES - got))
                 if not block:
                     break

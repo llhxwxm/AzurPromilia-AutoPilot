@@ -52,6 +52,58 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([r['domain'] for r in ranked], ['fast.example', 'slow.example'])
 
 
+class CancelAndCredentialTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.downloader = UpdateDownloader(Path(temporary.name))
+
+    def test_cancel_before_download_short_circuits(self):
+        self.downloader._cancel.set()
+        with mock.patch.object(github_update, 'probe_domains') as probe:
+            self.downloader._run(OFFICIAL, 'a.zip', 'a' * 64)
+        self.assertEqual(self.downloader.status()['status'], 'cancelled')
+        probe.assert_not_called()
+
+    def test_cancel_during_speed_probe_is_propagated(self):
+        rows = [(f'https://m{i}.example/x', f'm{i}.example') for i in range(2)] + [(OFFICIAL, 'github')]
+        with mock.patch.object(self.downloader, '_measure_speed', side_effect=InterruptedError('已取消下载')):
+            with self.assertRaises(InterruptedError):
+                self.downloader._order_by_speed(rows)
+
+    def test_mirror_requests_carry_no_credentials(self):
+        captured = []
+
+        class _FakeResponse:
+            def __init__(self, req):
+                self._req = req
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self._req.full_url
+
+            def read(self, size=-1):
+                return b'x' * (size if size and size > 0 else 1024)
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return _FakeResponse(req)
+
+        url = mirror_url('gh.noki.icu', OFFICIAL)
+        with mock.patch.object(github_update, 'urlopen', fake_urlopen):
+            speed = self.downloader._measure_speed(url, 'gh.noki.icu')
+        self.assertGreater(speed, 0)
+        headers = {key.lower(): value for key, value in captured[0].header_items()}
+        self.assertNotIn('authorization', headers)
+        self.assertNotIn('cookie', headers)
+        self.assertEqual(headers.get('range'), f'bytes=0-{github_update.SPEED_PROBE_BYTES - 1}')
+
+
 class DownloaderCandidateTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
