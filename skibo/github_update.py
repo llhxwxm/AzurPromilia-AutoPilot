@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -25,6 +26,9 @@ MIRROR_PROBE_TIMEOUT = 3.0
 MIRROR_PROBE_TTL = 600.0        # 探测结果缓存 10 分钟
 MIRROR_BUDGET_SECONDS = 90.0    # 镜像阶段总预算，超出改走官方源
 MIRROR_READ_TIMEOUT = 15.0
+SPEED_PROBE_BYTES = 1 << 20     # 选源测速：每个候选读 1 MiB 比较吞吐
+SPEED_PROBE_TIMEOUT = 6.0
+SPEED_PROBE_LIMIT = 6           # 最多同时测速的候选数（4 个镜像 + 官方）
 
 GITHUB_OWNER = 'xeKapw'
 GITHUB_REPO = 'AzurPromilia-AutoPilot'
@@ -229,6 +233,8 @@ class UpdateDownloader:
         final_path = dest_dir / file_name
         part_path = dest_dir / (file_name + '.part')
         candidates = self._download_candidates(url, expected_sha256)
+        if len(candidates) > 1:
+            candidates = self._order_by_speed(candidates)
         errors: list[str] = []
         started = time.monotonic()
         for index, (candidate, label) in enumerate(candidates):
@@ -293,6 +299,42 @@ class UpdateDownloader:
         alive = frozenset(str(r.get('domain')) for r in rows if r.get('ok'))
         self._mirror_probe_cache = (now, alive)
         return alive
+
+    def _order_by_speed(self, candidates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """并发拉每个候选的前 1 MiB，按实测吞吐降序；测不动的排到后面，官方源永远保留。"""
+        top = candidates[:SPEED_PROBE_LIMIT]
+        rest = candidates[SPEED_PROBE_LIMIT:]
+        speeds: dict[int, float] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=SPEED_PROBE_LIMIT) as pool:
+            futures = {pool.submit(self._measure_speed, url, label): i
+                       for i, (url, label) in enumerate(top)}
+            for future, i in futures.items():
+                try:
+                    speeds[i] = future.result()
+                except Exception:
+                    speeds[i] = 0.0
+        order = sorted(range(len(top)), key=lambda i: (-speeds.get(i, 0.0), i))
+        return [top[i] for i in order] + rest
+
+    def _measure_speed(self, url: str, label: str) -> float:
+        """读候选的前 1 MiB，返回字节/秒；任何失败都当作 0。"""
+        timeout = MIRROR_READ_TIMEOUT if label != 'github' else 30.0
+        req = Request(url, headers={
+            'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}',
+            'Range': f'bytes=0-{SPEED_PROBE_BYTES - 1}',
+            'Accept-Encoding': 'identity',
+        })
+        started = time.monotonic()
+        with urlopen(req, timeout=timeout) as resp:
+            self._validate_response_url(resp.geturl(), label)
+            got = 0
+            while got < SPEED_PROBE_BYTES:
+                block = resp.read(min(262144, SPEED_PROBE_BYTES - got))
+                if not block:
+                    break
+                got += len(block)
+            elapsed = time.monotonic() - started
+        return got / elapsed if got and elapsed > 0 else 0.0
 
     def _stream_candidate(self, candidate: str, label: str, part_path: Path, index: int) -> tuple[str, int]:
         hasher = hashlib.sha256()

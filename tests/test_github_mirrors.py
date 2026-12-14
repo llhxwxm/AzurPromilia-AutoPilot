@@ -92,6 +92,17 @@ class DownloaderCandidateTests(unittest.TestCase):
             rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
         self.assertEqual(rows, [(OFFICIAL, 'github')])
 
+    def test_speed_order_prefers_fastest_and_keeps_official(self):
+        rows = [(f'https://m{i}.example/x', f'm{i}.example') for i in range(4)] + [(OFFICIAL, 'github')]
+        speeds = {'m0.example': 100.0, 'm1.example': 900.0, 'm2.example': 0.0, 'm3.example': 300.0,
+                  'github': 500.0}
+        with mock.patch.object(self.downloader, '_measure_speed', create=True,
+                               side_effect=lambda url, label: speeds[label]):
+            ordered = self.downloader._order_by_speed(rows)
+        self.assertEqual([label for _, label in ordered],
+                         ['m1.example', 'github', 'm3.example', 'm0.example', 'm2.example'])
+        self.assertIn((OFFICIAL, 'github'), ordered)
+
     def test_redirect_validation(self):
         self.downloader._validate_response_url('https://gh.noki.icu/https://github.com/x/y', 'gh.noki.icu')
         with self.assertRaises(ValueError):
