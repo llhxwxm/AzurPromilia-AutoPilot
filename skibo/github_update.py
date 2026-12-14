@@ -18,7 +18,13 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import zipfile
 
-from skibo.github_mirrors import MIRROR_HOSTS, candidate_urls
+from skibo.github_mirrors import MIRROR_HOSTS, candidate_urls, probe_domains
+
+MIRROR_PROBE_LIMIT = 8          # 每次更新只探测排名靠前的几个镜像
+MIRROR_PROBE_TIMEOUT = 3.0
+MIRROR_PROBE_TTL = 600.0        # 探测结果缓存 10 分钟
+MIRROR_BUDGET_SECONDS = 90.0    # 镜像阶段总预算，超出改走官方源
+MIRROR_READ_TIMEOUT = 15.0
 
 GITHUB_OWNER = 'xeKapw'
 GITHUB_REPO = 'AzurPromilia-AutoPilot'
@@ -161,6 +167,7 @@ class UpdateDownloader:
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
+        self._mirror_probe_cache: tuple[float, frozenset[str]] | None = None
         self._state = {
             'status': 'idle',
             'file_name': '',
@@ -223,7 +230,11 @@ class UpdateDownloader:
         part_path = dest_dir / (file_name + '.part')
         candidates = self._download_candidates(url, expected_sha256)
         errors: list[str] = []
+        started = time.monotonic()
         for index, (candidate, label) in enumerate(candidates):
+            if label != 'github' and time.monotonic() - started > MIRROR_BUDGET_SECONDS:
+                errors.append('镜像阶段超时，改走官方源')
+                continue
             try:
                 actual_sha256, downloaded = self._stream_candidate(candidate, label, part_path, index)
             except InterruptedError:
@@ -256,20 +267,38 @@ class UpdateDownloader:
             self._state['error'] = '下载失败：' + '；'.join(errors[-3:])
 
     def _download_candidates(self, url: str, expected_sha256: str) -> list[tuple[str, str]]:
-        """候选下载源：先镜像、后官方；没有可用 SHA-256 时只用官方源。"""
+        """候选下载源：先探测排名靠前的镜像，只保留存活的，最后是官方源。"""
         official = [(url, 'github')]
         if not expected_sha256 or os.environ.get('APAP_DISABLE_MIRRORS'):
             return official
         try:
-            candidates = candidate_urls(url, include_official=True)
+            mirrors = candidate_urls(url, include_official=False)[:MIRROR_PROBE_LIMIT]
         except ValueError:
             return official
-        return candidates or official
+        alive = self._live_mirrors([label for _, label in mirrors])
+        if not alive:
+            return official
+        return [(u, label) for u, label in mirrors if label in alive] + official
+
+    def _live_mirrors(self, domains: list[str]) -> frozenset[str]:
+        """用固定探测文件的 MD5 判断镜像是否还活着；结果缓存，避免每次更新都探测。"""
+        cached = self._mirror_probe_cache
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < MIRROR_PROBE_TTL:
+            return cached[1]
+        try:
+            rows = probe_domains(domains, timeout=MIRROR_PROBE_TIMEOUT, workers=8)
+        except Exception:  # 探测失败不影响官方源下载
+            rows = []
+        alive = frozenset(str(r.get('domain')) for r in rows if r.get('ok'))
+        self._mirror_probe_cache = (now, alive)
+        return alive
 
     def _stream_candidate(self, candidate: str, label: str, part_path: Path, index: int) -> tuple[str, int]:
         hasher = hashlib.sha256()
         req = Request(candidate, headers={'User-Agent': f'AzurPromilia-AutoPilot/{CURRENT_VERSION}'})
-        with urlopen(req, timeout=30) as resp:
+        timeout = MIRROR_READ_TIMEOUT if label != 'github' else 30.0
+        with urlopen(req, timeout=timeout) as resp:
             self._validate_response_url(resp.geturl(), label)
             total = int(resp.headers.get('Content-Length') or 0)
             with self._lock:

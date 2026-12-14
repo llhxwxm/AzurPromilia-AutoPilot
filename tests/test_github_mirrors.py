@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from skibo import github_mirrors
+from skibo import github_update, github_mirrors
 from skibo.github_mirrors import candidate_urls, mirror_url, probe_domains
 from skibo.github_update import UpdateDownloader
 
@@ -59,9 +59,30 @@ class DownloaderCandidateTests(unittest.TestCase):
         self.downloader = UpdateDownloader(Path(temporary.name))
 
     def test_mirrors_first_with_sha(self):
-        rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        alive = [{'domain': row[0], 'ok': True, 'response_ms': 100.0}
+                 for row in github_mirrors.MIRRORS[:3]]
+        with mock.patch.object(github_update, 'probe_domains', return_value=alive) as probe:
+            rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
         self.assertEqual(rows[-1], (OFFICIAL, 'github'))
-        self.assertEqual(rows[0][1], github_mirrors.MIRRORS[0][0])
+        self.assertEqual([label for _, label in rows[:-1]], [r['domain'] for r in alive])
+        self.assertLessEqual(len(rows) - 1, github_update.MIRROR_PROBE_LIMIT)
+        self.assertEqual(len(probe.call_args.args[0]), github_update.MIRROR_PROBE_LIMIT)
+
+    def test_dead_mirrors_fall_back_to_official(self):
+        with mock.patch.object(github_update, 'probe_domains', return_value=[]):
+            rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        self.assertEqual(rows, [(OFFICIAL, 'github')])
+
+    def test_probe_failure_falls_back_to_official(self):
+        with mock.patch.object(github_update, 'probe_domains', side_effect=RuntimeError('boom')):
+            rows = self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        self.assertEqual(rows, [(OFFICIAL, 'github')])
+
+    def test_probe_result_is_cached(self):
+        with mock.patch.object(github_update, 'probe_domains', return_value=[]) as probe:
+            self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+            self.downloader._download_candidates(OFFICIAL, 'a' * 64)
+        self.assertEqual(probe.call_count, 1)
 
     def test_official_only_without_sha(self):
         self.assertEqual(self.downloader._download_candidates(OFFICIAL, ''), [(OFFICIAL, 'github')])
