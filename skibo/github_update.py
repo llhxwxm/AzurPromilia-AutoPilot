@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import zipfile
 
-from skibo.github_mirrors import MIRROR_HOSTS, candidate_urls, probe_domains
+from skibo.github_mirrors import candidate_urls, probe_domains
 
 MIRROR_PROBE_LIMIT = 8          # 每次更新只探测排名靠前的几个镜像
 MIRROR_PROBE_TIMEOUT = 3.0
@@ -328,7 +328,7 @@ class UpdateDownloader:
             return
         parsed = urlsplit(final_url)
         host = (parsed.hostname or '').lower()
-        allowed = MIRROR_HOSTS | _ALLOWED_DOWNLOAD_HOSTS
+        allowed = {label.lower()} | _ALLOWED_DOWNLOAD_HOSTS
         if parsed.scheme != 'https' or host not in allowed:
             raise ValueError('下载被重定向到非白名单域名')
 
